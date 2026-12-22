@@ -1,0 +1,27 @@
+[package]
+name = "git-bucket"
+edition.workspace = true
+publish.workspace = true
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "git_bucket"
+path = "src/lib.rs"
+
+[[bin]]
+name = "git-bucket"
+path = "src/main.rs"
+
+[dependencies]
+bucket-core = { path = "../bucket-core" }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+squelch = { version = "0.3", features = ["style"] }
+thiserror = "2"
+
+[lints]
+workspace = true
