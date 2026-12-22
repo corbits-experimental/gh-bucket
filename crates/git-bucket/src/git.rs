@@ -428,6 +428,47 @@ impl GitCli {
         Ok((code, output.stdout, stderr))
     }
 
+    fn run_merge_tree_raw(
+        &self,
+        merge_base: &GitOid,
+        left: &GitOid,
+        right: &GitOid,
+    ) -> Result<(i32, Vec<u8>, String), GitError> {
+        let mb_arg = format!("--merge-base={merge_base}");
+        self.run_raw(
+            &[
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                "-z",
+                &mb_arg,
+                left.as_str(),
+                right.as_str(),
+            ],
+            &[],
+        )
+    }
+
+    fn wrap_tree_as_commit(&self, oid: &GitOid) -> Result<Option<GitOid>, GitError> {
+        let Ok(obj_type) = self.run_ok_stdout(&["cat-file", "-t", oid.as_str()], &[]) else {
+            return Ok(None);
+        };
+        if obj_type != "tree" {
+            return Ok(None);
+        }
+        let raw = self.run_ok_stdout(
+            &[
+                "commit-tree",
+                oid.as_str(),
+                "-m",
+                "git-bucket merge operand",
+            ],
+            &DETERMINISTIC_COMMIT_ENV,
+        )?;
+        Ok(Some(parse_oid("commit-tree", &raw)?))
+    }
+
     fn run_ok_stdout(&self, args: &[&str], envs: &[(&str, &str)]) -> Result<String, GitError> {
         let (code, stdout, stderr) = self.run_raw(args, envs)?;
         if code != 0 {
@@ -464,50 +505,24 @@ impl GitMerger for GitCli {
         left: &GitOid,
         right: &GitOid,
     ) -> Result<MergeTreeOutcome, Self::Error> {
-        let mb_arg = format!("--merge-base={merge_base}");
-        let (code, stdout, stderr) = self.run_raw(
-            &[
-                "merge-tree",
-                "--write-tree",
-                "--name-only",
-                "--no-messages",
-                "-z",
-                &mb_arg,
-                left.as_str(),
-                right.as_str(),
-            ],
-            &[],
-        )?;
-        if code != 0 && code != 1 {
-            return Err(GitError::CommandFailed {
-                command: "merge-tree".to_string(),
-                code,
-                stderr,
-            });
-        }
-
-        let mut parts = stdout.split(|&b| b == 0);
-        let first = parts.next().unwrap_or_default();
-        let tree_raw = String::from_utf8(first.to_vec()).map_err(|_| GitError::InvalidUtf8 {
-            command: "merge-tree".to_string(),
-        })?;
-        let tree_sha = parse_oid("merge-tree", tree_raw.trim())?;
-
-        if code == 0 {
-            return Ok(MergeTreeOutcome::Clean { tree_sha });
-        }
-
-        let mut file_set = BTreeSet::new();
-        for part in parts {
-            if part.is_empty() {
-                break;
+        let (code, stdout, stderr) = self.run_merge_tree_raw(merge_base, left, right)?;
+        let first_empty = stdout
+            .split(|&b| b == 0)
+            .next()
+            .is_none_or(|part| part.iter().all(u8::is_ascii_whitespace));
+        if code != 0 && (code != 1 || first_empty) {
+            let wrapped_mb = self.wrap_tree_as_commit(merge_base)?;
+            let wrapped_left = self.wrap_tree_as_commit(left)?;
+            let wrapped_right = self.wrap_tree_as_commit(right)?;
+            if wrapped_mb.is_some() || wrapped_left.is_some() || wrapped_right.is_some() {
+                let mb = wrapped_mb.as_ref().unwrap_or(merge_base);
+                let l = wrapped_left.as_ref().unwrap_or(left);
+                let r = wrapped_right.as_ref().unwrap_or(right);
+                let (retry_code, retry_stdout, retry_stderr) = self.run_merge_tree_raw(mb, l, r)?;
+                return parse_merge_tree_output(retry_code, &retry_stdout, retry_stderr);
             }
-            file_set.insert(String::from_utf8_lossy(part).to_string());
         }
-        Ok(MergeTreeOutcome::Conflict {
-            tree_sha,
-            files: file_set.into_iter().collect(),
-        })
+        parse_merge_tree_output(code, &stdout, stderr)
     }
 
     fn commit_tree(
@@ -666,6 +681,51 @@ fn path_to_str(path: &Path) -> Result<&str, GitError> {
         .ok_or_else(|| GitError::NonUtf8Path(path.to_path_buf()))
 }
 
+fn parse_merge_tree_output(
+    code: i32,
+    stdout: &[u8],
+    stderr: String,
+) -> Result<MergeTreeOutcome, GitError> {
+    if code != 0 && code != 1 {
+        return Err(GitError::CommandFailed {
+            command: "merge-tree".to_string(),
+            code,
+            stderr,
+        });
+    }
+
+    let mut parts = stdout.split(|&b| b == 0);
+    let first = parts.next().unwrap_or_default();
+    let tree_raw = String::from_utf8(first.to_vec()).map_err(|_| GitError::InvalidUtf8 {
+        command: "merge-tree".to_string(),
+    })?;
+    let tree_trimmed = tree_raw.trim();
+    if code == 1 && tree_trimmed.is_empty() {
+        return Err(GitError::CommandFailed {
+            command: "merge-tree".to_string(),
+            code,
+            stderr,
+        });
+    }
+    let tree_sha = parse_oid("merge-tree", tree_trimmed)?;
+
+    if code == 0 {
+        return Ok(MergeTreeOutcome::Clean { tree_sha });
+    }
+
+    let mut file_set = BTreeSet::new();
+    for part in parts {
+        if part.is_empty() {
+            break;
+        }
+        file_set.insert(String::from_utf8_lossy(part).to_string());
+    }
+    Ok(MergeTreeOutcome::Conflict {
+        tree_sha,
+        files: file_set.into_iter().collect(),
+    })
+}
+
 fn parse_oid(command: &str, raw: &str) -> Result<GitOid, GitError> {
     GitOid::new(raw).map_err(|err| GitError::InvalidOid {
         command: command.to_string(),
@@ -767,6 +827,118 @@ mod tests {
             fs::read_dir(dir.path())?.next().is_none(),
             "written entries must be cleaned on rollback"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_tree_empty_stdout_exit_one_returns_command_failed() {
+        let stderr = "error: object abc123 is a tree, not a commit".to_string();
+        let err = parse_merge_tree_output(1, b"", stderr.clone());
+        assert!(matches!(
+            err,
+            Err(GitError::CommandFailed {
+                ref command,
+                code: 1,
+                stderr: ref actual_stderr,
+            }) if command == "merge-tree" && actual_stderr == &stderr
+        ));
+    }
+
+    fn run_git_test(dir: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+        let output = Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(DETERMINISTIC_COMMIT_ENV)
+            .current_dir(dir)
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wrap_tree_as_commit_matches_direct_tree_merge() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDirGuard::create("wrap-tree-merge-test")?;
+        let repo = dir.path();
+
+        run_git_test(repo, &["init", "-b", "main"])?;
+        fs::write(repo.join("shared.txt"), "base\n")?;
+        run_git_test(repo, &["add", "."])?;
+        run_git_test(repo, &["commit", "-m", "base"])?;
+
+        let git = GitCli::open(repo)?;
+        let base_commit = git.rev_parse_commit("HEAD")?;
+        let base_tree = git.resolve_tree(&base_commit)?;
+
+        // Branch A: modifies a.txt and shared.txt
+        run_git_test(repo, &["checkout", "-b", "branch-a"])?;
+        fs::write(repo.join("a.txt"), "from a\n")?;
+        run_git_test(repo, &["add", "."])?;
+        run_git_test(repo, &["commit", "-m", "add a"])?;
+        let clean_left = git.rev_parse_commit("HEAD")?;
+
+        fs::write(repo.join("shared.txt"), "left change\n")?;
+        run_git_test(repo, &["add", "."])?;
+        run_git_test(repo, &["commit", "-m", "conflict left"])?;
+        let conflict_left = git.rev_parse_commit("HEAD")?;
+
+        // Branch B: modifies b.txt and shared.txt
+        run_git_test(repo, &["checkout", "-b", "branch-b", "main"])?;
+        fs::write(repo.join("b.txt"), "from b\n")?;
+        run_git_test(repo, &["add", "."])?;
+        run_git_test(repo, &["commit", "-m", "add b"])?;
+        let clean_right = git.rev_parse_commit("HEAD")?;
+
+        fs::write(repo.join("shared.txt"), "right change\n")?;
+        run_git_test(repo, &["add", "."])?;
+        run_git_test(repo, &["commit", "-m", "conflict right"])?;
+        let conflict_right = git.rev_parse_commit("HEAD")?;
+
+        let wrapped_base = git
+            .wrap_tree_as_commit(&base_tree)?
+            .ok_or("expected tree OID to wrap as commit")?;
+        assert!(
+            git.wrap_tree_as_commit(&base_commit)?.is_none(),
+            "commit OID must not be wrapped"
+        );
+
+        // Clean merge: wrapped base tree commit matches both base_commit and direct raw-tree merge_tree
+        let (code, stdout, stderr) =
+            git.run_merge_tree_raw(&wrapped_base, &clean_left, &clean_right)?;
+        let wrapped_clean = parse_merge_tree_output(code, &stdout, stderr)?;
+        let direct_clean = git.merge_tree(&base_tree, &clean_left, &clean_right)?;
+        let (base_code, base_stdout, base_stderr) =
+            git.run_merge_tree_raw(&base_commit, &clean_left, &clean_right)?;
+        let commit_clean = parse_merge_tree_output(base_code, &base_stdout, base_stderr)?;
+        assert_eq!(wrapped_clean, direct_clean);
+        assert_eq!(wrapped_clean, commit_clean);
+        assert!(matches!(wrapped_clean, MergeTreeOutcome::Clean { .. }));
+
+        // Conflict merge: wrapped base tree commit matches both base_commit and direct raw-tree merge_tree
+        let (code, stdout, stderr) =
+            git.run_merge_tree_raw(&wrapped_base, &conflict_left, &conflict_right)?;
+        let wrapped_conflict = parse_merge_tree_output(code, &stdout, stderr)?;
+        let direct_conflict = git.merge_tree(&base_tree, &conflict_left, &conflict_right)?;
+        let (base_code, base_stdout, base_stderr) =
+            git.run_merge_tree_raw(&base_commit, &conflict_left, &conflict_right)?;
+        let commit_conflict = parse_merge_tree_output(base_code, &base_stdout, base_stderr)?;
+        assert_eq!(wrapped_conflict, direct_conflict);
+        assert_eq!(wrapped_conflict, commit_conflict);
+        assert!(matches!(
+            wrapped_conflict,
+            MergeTreeOutcome::Conflict { ref files, .. } if files == &["shared.txt"]
+        ));
+
         Ok(())
     }
 }
